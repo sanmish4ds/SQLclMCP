@@ -167,11 +167,33 @@ flowchart TB
 | Component | Role |
 |-----------|------|
 | **sql-learn-server.js** | HTTP server: learning UI, book index, natural-language → Oracle SQL via LLM (OpenAI-compatible API), TPC-H schema hints, Oracle rules. Guided “Listen” can use **ElevenLabs** (`ELEVENLABS_API_KEY`, `POST /guided-podcast-tts`) or the browser’s speech API. Evaluation uses **LLM mode only**. |
+| **anchor-client.js** | Optional server-side client for a private Anchor gateway (`ANCHOR_URL`, `ANCHOR_HTTP_TOKEN`). Normalizes Anchor HTTP responses. The token is not sent to the browser. |
 | **run_sql_evaluation.py** | Orchestrator: loads tests, baseline phase (gold SQL), generated-SQL phase (HTTP API), compares results (semantic, exact order, extract string), EXPLAIN PLAN, writes `sql_evaluation_*.json`. |
 | **Oracle Database** | Runs baseline and generated SQL, returns rows and supports EXPLAIN PLAN (cost, cardinality, bytes). TPC-H schema; connection via oracledb (user/password/DSN). |
 | **visualize_results.py** | Reads evaluation JSON and produces 13 graphs (e.g. complexity distribution, accuracy by tier, latency comparison, EXPLAIN deltas) and 6 table PNGs. Invoked automatically after a run unless `--no-visualize`. |
 | **export_failure_cases.py** | From an evaluation JSON, builds a markdown report of failure cases with baseline SQL vs generated SQL and optional error/plan diff. |
 | **research/** | LaTeX paper (main.tex, sections, figures, tables) and references. Documents methodology, results, failure analysis, and deployment recommendations. |
+| **scripts/mock-anchor.js** | Local HTTP stand-in for Anchor, used to try the demo UI without the private gateway. |
+
+---
+
+## Optional Anchor demo mode
+
+Anchor is a separate private service. This repo only calls its HTTP API and displays the result. Nothing here implements Anchor’s checks.
+
+When `ANCHOR_URL` is set on the Node server, the UI shows an **Anchor mode** toggle (off by default). Turning it on opens a pinned session (`POST /v1/sessions` with `pin: true`). Generated SQL and lab `SELECT`s then go through `POST /v1/query` (with `follow_up` after the first query in that session) instead of `POST /execute-sql` or the lab’s direct Oracle run. With the toggle off, or with `ANCHOR_URL` unset, those existing paths are unchanged.
+
+The browser talks only to this server (`/anchor/status`, `/anchor/sessions`, `/anchor/query`, `/anchor/repin`, `/anchor/replay`). `ANCHOR_HTTP_TOKEN` is attached server-side. Netlify proxies those paths the same way it proxies `/execute-sql`. If Anchor is down, the UI reports that and leaves direct execution available with the toggle off.
+
+The UI shows a receipt badge (snapshot/SCN and reconciliation status) and, when a principal was sent, an attestation badge: complete, incomplete with an at-least bound (no hidden total), or refused. Withheld and refused answers show Anchor’s reason. They are not rendered as zero rows. Repin asks Anchor for a new snapshot. Replay asks Anchor to replay one receipt.
+
+| Variable | Where | Purpose |
+|----------|--------|---------|
+| `ANCHOR_URL` | Render (Node server) | Base URL of the Anchor gateway. Unset = Anchor mode hidden. |
+| `ANCHOR_HTTP_TOKEN` | Render (Node server) | Bearer token. Never put this in Netlify or in the frontend. |
+| `ANCHOR_TIMEOUT_MS` | Render (optional) | Request timeout. Default 15000. |
+
+A demo principal (`NATIONAL` or `EAST`) is chosen in the browser and forwarded as `principal` on `/v1/query`. Local mock: `npm run mock:anchor` (see README).
 
 ---
 
@@ -190,6 +212,7 @@ flowchart TB
 ```
 sql-learn/  (repo root)
 ├── sql-learn-server.js         # HTTP server (UI + LLM SQL generation)
+├── anchor-client.js            # Optional Anchor HTTP adapter (server-side token)
 ├── book-index.js               # EPUB → searchable book chunks
 ├── schema-reference.json       # Static schema + tips for UI / fallback
 ├── .env                        # Config: LLM_API_KEY, ENABLE_LLM_SQL_GEN, DB_*, etc.
@@ -199,6 +222,8 @@ sql-learn/  (repo root)
 │
 ├── app/
 │   └── index.html              # Main browser UI (GET /); also hosted on Netlify (easynlsql.netlify.app)
+├── scripts/
+│   └── mock-anchor.js          # Local Anchor HTTP stand-in for the demo toggle
 │
 ├── experiments/
 │   ├── run_sql_evaluation.py   # Evaluation engine (RQ1–RQ4)

@@ -1,0 +1,50 @@
+# Easy NL2SQL
+
+Natural language to Oracle SQL: course book, AI explain, and optional live runs. The browser UI is `app/index.html` (Netlify). The API is `sql-learn-server.js` (Render). `netlify.toml` proxies API paths to the Node server.
+
+```bash
+npm start
+```
+
+The server listens on `0.0.0.0:$PORT` (default 3000). Copy `.env.example` to `.env` for LLM, Oracle, and book settings. See `ARCHITECTURE.md` for the rest of the layout.
+
+## Optional Anchor demo
+
+Anchor is a separate private gateway. This app can pin a conversation to one database snapshot, show the receipt Anchor returns, and show an attestation for a demo principal. The checks themselves run inside Anchor.
+
+Set these on the **Node server only** (Render). Do not put the token in Netlify or in the browser.
+
+| Variable | Required | Purpose |
+|----------|----------|---------|
+| `ANCHOR_URL` | yes, to show the toggle | Base URL of the Anchor service, with no path suffix. |
+| `ANCHOR_HTTP_TOKEN` | yes, when URL is set | Bearer token. Stays on the server. |
+| `ANCHOR_TIMEOUT_MS` | no | Timeout in milliseconds. Default `15000`. |
+
+When `ANCHOR_URL` is unset, the Anchor toggle is hidden and SQL execution stays on the existing `/execute-sql` and lab Oracle paths.
+
+### Try it locally against the mock
+
+Terminal 1:
+
+```bash
+ANCHOR_HTTP_TOKEN=mock-token npm run mock:anchor
+```
+
+The mock listens on `127.0.0.1:8791`.
+
+Terminal 2:
+
+```bash
+ANCHOR_URL=http://127.0.0.1:8791 ANCHOR_HTTP_TOKEN=mock-token npm start
+```
+
+Open `http://127.0.0.1:3000`. Turn **Anchor mode** on (it is off until you do). Ask a question in the SQL lab, or paste a `SELECT`. Choose principal `NATIONAL` or `EAST` to see an attestation badge. `EAST` is an incomplete answer with an at-least bound.
+
+SQL comments select other mock responses (the mock does not judge the SQL):
+
+- `-- anchor:withhold` — withheld, with a reason (not zero rows)
+- `-- anchor:refuse` — refused
+- `-- anchor:lease-failed` — the pinned snapshot could not be leased
+- `-- anchor:attest-refused` — attestation refused
+
+**Repin snapshot** asks for a new snapshot. **Replay receipt** on an answer replays that receipt. `npm run test:anchor` covers the adapter and these routes.
