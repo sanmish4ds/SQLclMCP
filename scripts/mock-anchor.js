@@ -60,15 +60,16 @@ function createMockAnchorServer(options = {}) {
 
   function fixture(sql, principal) {
     const text = String(sql || '');
-    if (/anchor:\s*ora\b/i.test(text)) {
-      return {
-        decision: 'error',
-        reason: 'ORA-00942: table or view does not exist',
-        rows: [],
-      };
-    }
     if (/anchor:\s*recon-null/i.test(text)) {
       return { decision: 'allow', reason: null, rows: [{ REGION: 'EAST', REVENUE: 40 }], reconciliation: null };
+    }
+    if (/anchor:\s*recon-na/i.test(text)) {
+      return {
+        decision: 'allow',
+        reason: null,
+        rows: [{ REGION: 'EAST', REVENUE: 40 }],
+        reconciliationStatus: 'not_applicable',
+      };
     }
     if (/anchor:\s*lease[-_ ]?failed/i.test(text)) {
       return { decision: 'lease_failed', reason: 'Could not lease the pinned snapshot.', rows: [] };
@@ -249,6 +250,16 @@ function createMockAnchorServer(options = {}) {
           send(res, 400, { error: 'ORA-00904: "LINEITEM"."L_ORDERKEY": invalid identifier' });
           return;
         }
+        if (/anchor:\s*ora\b/i.test(sqlText)) {
+          session.broken = true;
+          send(res, 400, {
+            decision: 'error',
+            reason: 'ORA-00942: table or view does not exist',
+            rows: [],
+            receipt: null,
+          });
+          return;
+        }
         const followUp = body.follow_up === true;
         if (followUp && session.queries < 1) {
           send(res, 400, { error: 'follow_up requires an earlier query in this session' });
@@ -260,7 +271,7 @@ function createMockAnchorServer(options = {}) {
         const receiptId = 'rcpt_' + String(seq++);
         const reconciliation = picked.reconciliation === null
           ? null
-          : { status: picked.decision === 'allow' ? 'reconciled' : picked.decision };
+          : { status: picked.reconciliationStatus || (picked.decision === 'allow' ? 'reconciled' : picked.decision) };
         const receipt = {
           id: receiptId,
           scn: session.scn,

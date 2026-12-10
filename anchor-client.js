@@ -318,10 +318,12 @@ function createAnchorClient(env = process.env) {
       }
       if (res.status === 401) return { ok: false, status: 401, error: 'unauthorized' };
       if (!res.ok) {
-        const upstream = asObject(json);
-        const msg = (upstream && messageText(upstream.error != null ? upstream.error : upstream.message))
+        const upstream = asObject(json) || {};
+        const msg = messageText(upstream.error)
+          || messageText(upstream.message)
+          || messageText(upstream.reason)
           || ('HTTP ' + res.status);
-        return { ok: false, status: res.status, error: msg };
+        return { ok: false, status: res.status, error: msg, body: upstream };
       }
       return { ok: true, status: res.status, body: json };
     } catch (err) {
@@ -375,7 +377,22 @@ function createAnchorClient(env = process.env) {
     const maxRows = Number(src.maxRows != null ? src.maxRows : src.max_rows);
     if (Number.isFinite(maxRows) && maxRows > 0) payload.max_rows = Math.min(500, Math.floor(maxRows));
     const res = await request('POST', '/v1/query', payload);
-    if (!res.ok) return failure(res);
+    if (!res.ok) {
+      const upstream = asObject(res.body);
+      if (upstream && normalizeDecision(pick(upstream, ['decision', 'outcome', 'verdict'])) === 'error') {
+        const normalized = normalizeQuery(upstream);
+        const reason = normalized.reason || res.error;
+        return {
+          ok: false,
+          status: res.status,
+          ...normalized,
+          success: false,
+          reason,
+          error: reason,
+        };
+      }
+      return failure(res);
+    }
     return { ok: true, ...normalizeQuery(res.body) };
   }
 

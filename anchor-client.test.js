@@ -209,6 +209,12 @@ test('reconciliation status is read from an object or left null', () => {
   });
   assert.strictEqual(reconciled.receipt.reconciliation, 'reconciled');
   assert.strictEqual(JSON.stringify(reconciled).includes('matched'), false);
+  const skipped = normalizeQuery({
+    decision: 'allow',
+    rows: [{ AMOUNT: 1 }],
+    receipt: { id: 'rcpt_na', scn: 9, reconciliation: { status: 'not_applicable' } },
+  });
+  assert.strictEqual(skipped.receipt.reconciliation, 'not_applicable');
   const missing = normalizeQuery({
     decision: 'allow',
     rows: [{ AMOUNT: 1 }],
@@ -284,14 +290,25 @@ test('Anchor database errors keep the gateway text and mark a dead session', asy
   });
   try {
     const session = await client.openSession();
+    const na = await client.query({
+      session_id: session.session_id,
+      sql: 'SELECT amount FROM sales -- anchor:recon-na',
+    });
+    assert.strictEqual(na.decision, 'allow');
+    assert.strictEqual(na.receipt.reconciliation, 'not_applicable');
     const ora = await client.query({
       session_id: session.session_id,
       sql: 'SELECT amount FROM missing_table -- anchor:ora',
     });
+    assert.strictEqual(ora.ok, false);
+    assert.strictEqual(ora.status, 400);
     assert.strictEqual(ora.decision, 'error');
     assert.strictEqual(ora.show_rows, false);
     assert.strictEqual(ora.rows, null);
-    assert.match(ora.reason, /ORA-00942: table or view does not exist/);
+    assert.strictEqual(ora.receipt, null);
+    assert.strictEqual(ora.reason, 'ORA-00942: table or view does not exist');
+    assert.strictEqual(ora.error, 'ORA-00942: table or view does not exist');
+    assert.notStrictEqual(ora.error, 'HTTP 400');
 
     const next = await client.query({
       session_id: session.session_id,
@@ -497,10 +514,14 @@ test('HTTP routes keep direct /execute-sql and hide the token', async () => {
       }),
     });
     const oraBody = await ora.json();
-    assert.strictEqual(ora.status, 200);
+    assert.strictEqual(ora.status, 400);
     assert.strictEqual(oraBody.decision, 'error');
     assert.strictEqual(oraBody.rows, null);
-    assert.match(oraBody.reason, /ORA-00942/);
+    assert.strictEqual(oraBody.receipt, null);
+    assert.strictEqual(oraBody.session_invalid, false);
+    assert.strictEqual(oraBody.reason, 'ORA-00942: table or view does not exist');
+    assert.strictEqual(oraBody.error, 'ORA-00942: table or view does not exist');
+    assert.notStrictEqual(oraBody.error, 'HTTP 400');
     const stuck = await fetch('http://127.0.0.1:' + appPort + '/anchor/query', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

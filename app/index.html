@@ -1697,6 +1697,12 @@
         body: JSON.stringify(payload),
       });
       const data = await r.json().catch(function () { return {}; });
+      if (data.decision === 'error') {
+        if (!data.reason && data.error) data.reason = data.error;
+        anchorQueryFailed = true;
+        anchorQueried = true;
+        return data;
+      }
       if (!r.ok || (data.success === false && !data.decision)) {
         const rawMsg = data.error || data.reason || 'Anchor query failed';
         const err = new Error(typeof rawMsg === 'string' ? rawMsg : 'Anchor query failed');
@@ -1706,8 +1712,7 @@
         anchorQueryFailed = true;
         throw err;
       }
-      if (data.decision === 'error') anchorQueryFailed = true;
-      else if (data.decision === 'allow') anchorQueryFailed = false;
+      if (data.decision === 'allow') anchorQueryFailed = false;
       anchorQueried = true;
       if (data.receipt && data.receipt.scn != null) {
         anchorSession.scn = data.receipt.scn;

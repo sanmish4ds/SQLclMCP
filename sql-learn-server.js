@@ -1480,12 +1480,22 @@ function writeAnchorResult(response, out) {
     out.status === 404
     || /unknown session|invalid session|session is invalid|session (was )?not found|session expired|no longer valid/i.test(String(error || ''))
   ));
-  sendJson(response, status, {
+  const body = {
     success: false,
     error,
     session_invalid: sessionInvalid,
     unavailable: !!(out && (out.unavailable || out.configured === false)) || status === 503,
-  });
+  };
+  if (out && out.decision) {
+    body.decision = out.decision;
+    body.reason = out.reason || error;
+    body.rows = out.rows;
+    body.show_rows = out.show_rows;
+    body.rowCount = out.rowCount;
+    body.receipt = out.receipt || null;
+    body.columns = out.columns || [];
+  }
+  sendJson(response, status, body);
 }
 
 function sanitizeAnchorPrincipal(value) {
