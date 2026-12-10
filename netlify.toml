@@ -76,6 +76,36 @@
   force = true
 
 [[redirects]]
+  from = "/anchor/status"
+  to = "https://sqlclmcp-1.onrender.com/anchor/status"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/anchor/sessions"
+  to = "https://sqlclmcp-1.onrender.com/anchor/sessions"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/anchor/query"
+  to = "https://sqlclmcp-1.onrender.com/anchor/query"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/anchor/repin"
+  to = "https://sqlclmcp-1.onrender.com/anchor/repin"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/anchor/replay"
+  to = "https://sqlclmcp-1.onrender.com/anchor/replay"
+  status = 200
+  force = true
+
+[[redirects]]
   from = "/reload-rules"
   to = "https://sqlclmcp-1.onrender.com/reload-rules"
   status = 200

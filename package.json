@@ -5,6 +5,8 @@
   "main": "sql-learn-server.js",
   "scripts": {
     "start": "node sql-learn-server.js",
+    "mock:anchor": "node scripts/mock-anchor.js",
+    "test:anchor": "node --test anchor-client.test.js",
     "test:guardrails": "node --test guardrails/tests/*.test.js",
     "guardrails": "guardrails/.venv/bin/python guardrails/server.py"
   },

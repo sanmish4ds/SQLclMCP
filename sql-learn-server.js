@@ -66,6 +66,7 @@ const {
   synthesizeVerdict,
 } = require('./hallucination-grounding');
 const { sqlFirewall, createGuardrailsClient } = require('./guardrails-client');
+const { createAnchorClient } = require('./anchor-client');
 let oracledb;
 try { oracledb = require('oracledb'); } catch (_) { oracledb = null; }
 
@@ -175,6 +176,8 @@ const craTelemetry = createCraTelemetryFromEnv(__dirname);
 
 /** NVIDIA NeMo Guardrails sidecar (guardrails/server.py); no-op unless GUARDRAILS_URL is set. */
 const guardrails = createGuardrailsClient();
+/** Anchor trust gateway. No-op unless ANCHOR_URL is set. Token stays on this server. */
+const anchor = createAnchorClient();
 /** /api/invoke run-sql: allow INSERT/UPDATE/DELETE/DDL (autoCommit) only when explicitly opted in. */
 const LAB_ALLOW_DML = envTruthy(process.env.LAB_ALLOW_DML);
 
@@ -1376,6 +1379,98 @@ async function synthesizeConversationalPodcastMp3(dialogue, fallbackText) {
 // Load rules on startup (book loads in startServer after optional URL fetch)
 loadSQLRules();
 
+function sendJson(response, status, obj) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  response.end(JSON.stringify(obj));
+}
+
+function readJsonBody(request, response, onBody) {
+  let body = '';
+  let tooLarge = false;
+  request.on('data', (chunk) => {
+    body += chunk.toString();
+    if (body.length > MAX_REQUEST_BODY_BYTES) {
+      tooLarge = true;
+      sendJson(response, 413, { success: false, error: 'Request too large' });
+      try { request.destroy(); } catch (_) {}
+    }
+  });
+  request.on('end', () => {
+    if (tooLarge || response.writableEnded) return;
+    const rl = rateLimitOk(request);
+    if (!rl.ok) {
+      response.writeHead(429, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Retry-After': String(rl.retryAfterSec),
+      });
+      response.end(JSON.stringify({ success: false, error: 'Rate limited', retry_after_seconds: rl.retryAfterSec }));
+      return;
+    }
+    let data = {};
+    if (body.trim()) {
+      try {
+        data = JSON.parse(body);
+      } catch (_) {
+        sendJson(response, 400, { success: false, error: 'Invalid JSON' });
+        return;
+      }
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      sendJson(response, 400, { success: false, error: 'Expected a JSON object' });
+      return;
+    }
+    Promise.resolve(onBody(data)).catch((err) => {
+      if (response.writableEnded) return;
+      console.error(`[${APP_DISPLAY_NAME}] Anchor route error:`, err && err.message ? err.message : err);
+      sendJson(response, 500, { success: false, error: 'Anchor request failed' });
+    });
+  });
+}
+
+function anchorNotConfigured(response) {
+  sendJson(response, 503, {
+    success: false,
+    error: 'Anchor is not configured',
+    anchor_configured: false,
+    unavailable: true,
+  });
+}
+
+function writeAnchorResult(response, out) {
+  if (out && out.ok) {
+    const body = Object.assign({}, out);
+    delete body.ok;
+    delete body.configured;
+    delete body.unavailable;
+    delete body.status;
+    sendJson(response, 200, body);
+    return;
+  }
+  let status = 502;
+  if (!out || out.configured === false) status = 503;
+  else if (out.unavailable) status = 503;
+  else if (out.status === 404) status = 404;
+  else if (out.status === 400) status = 400;
+  else if (out.status === 401) status = 502;
+  let error = (out && out.error) || 'Anchor request failed';
+  if (out && out.status === 401) error = 'Anchor rejected the server credential.';
+  if (out && out.status === 404) {
+    error = 'Anchor session or receipt was not found. Turn Anchor mode off and on to pin a new snapshot.';
+  }
+  sendJson(response, status, {
+    success: false,
+    error,
+    unavailable: !!(out && (out.unavailable || out.configured === false)) || status === 503,
+  });
+}
+
+function sanitizeAnchorPrincipal(value) {
+  const s = String(value == null ? '' : value).trim();
+  if (!s) return '';
+  if (!/^[A-Za-z0-9_.-]{1,64}$/.test(s)) return null;
+  return s;
+}
+
 // ── HTTP Request Handler ──────────────────────────────────────────────────────
 
 const requestHandler = (request, response) => {
@@ -1437,6 +1532,11 @@ const requestHandler = (request, response) => {
         generate_batch: 'POST /generate-batch — body: { "questions": ["q1"], "mode": "…" }',
         explain_sql: 'POST /explain-sql — body: { "sql": "…", "question": "…", "use_book_context": true }',
         execute_sql: 'POST /execute-sql — body: { "sql": "…" } (opt-in)',
+        anchor_status: 'GET /anchor/status — whether ANCHOR_URL is set and the gateway health probe succeeded (no token)',
+        anchor_sessions: 'POST /anchor/sessions — open a pinned Anchor session (server-side token)',
+        anchor_query: 'POST /anchor/query — body: { "session_id", "sql", "follow_up"?, "principal"? } — run SQL through Anchor',
+        anchor_repin: 'POST /anchor/repin — body: { "session_id" } — pin the session to a new snapshot',
+        anchor_replay: 'POST /anchor/replay — body: { "receipt_id" } — replay a receipt',
         schema: 'GET /schema — tables and columns',
         api_tools: 'GET /api/tools — lab tool list (DB readiness)',
         api_invoke: 'POST /api/invoke — body: { "tool": "run-sql|…", "params": {…} }',
@@ -1755,6 +1855,7 @@ const requestHandler = (request, response) => {
         cra_soft_guards_enabled: !!craTelemetry.softGuardsEnabled,
         cra_telemetry_stdout: !!craTelemetry.logStdout,
         guardrails: guardrailsStatus,
+        anchor_configured: anchor.configured,
         lab_allow_dml: LAB_ALLOW_DML,
         book: bookIndex.loaded
           ? {
@@ -2757,6 +2858,93 @@ const requestHandler = (request, response) => {
     return;
   }
 
+  // Anchor trust gateway (optional). Browser calls these routes; this server holds the token.
+  if (pathname === '/anchor/status' && request.method === 'GET') {
+    if (!anchor.configured) {
+      sendJson(response, 200, { configured: false, reachable: false });
+      return;
+    }
+    anchor.status().then((st) => {
+      if (response.writableEnded) return;
+      sendJson(response, 200, st);
+    }).catch(() => {
+      if (response.writableEnded) return;
+      sendJson(response, 200, { configured: true, reachable: false, error: 'Anchor is unreachable' });
+    });
+    return;
+  }
+
+  if (pathname === '/anchor/sessions' && request.method === 'POST') {
+    readJsonBody(request, response, async () => {
+      if (!anchor.configured) {
+        anchorNotConfigured(response);
+        return;
+      }
+      writeAnchorResult(response, await anchor.openSession());
+    });
+    return;
+  }
+
+  if (pathname === '/anchor/query' && request.method === 'POST') {
+    readJsonBody(request, response, async (data) => {
+      if (!anchor.configured) {
+        anchorNotConfigured(response);
+        return;
+      }
+      const sql = String(data.sql || '').trim().replace(/;\s*$/, '');
+      if (!sql) {
+        sendJson(response, 400, { success: false, error: 'No SQL provided' });
+        return;
+      }
+      const fw = sqlFirewall(sql);
+      if (!fw.allowed) {
+        sendJson(response, 400, {
+          success: false,
+          error: 'Only a single read-only SELECT (or WITH … SELECT) on the practice schema can run.',
+          blocked: 'unsafe_sql',
+          violations: fw.violations,
+        });
+        return;
+      }
+      const principal = sanitizeAnchorPrincipal(data.principal);
+      if (principal === null) {
+        sendJson(response, 400, { success: false, error: 'Invalid principal' });
+        return;
+      }
+      const followUp = data.follow_up === true || data.follow_up === 'true';
+      writeAnchorResult(response, await anchor.query({
+        session_id: data.session_id,
+        sql,
+        follow_up: followUp,
+        principal: principal || undefined,
+        max_rows: 500,
+      }));
+    });
+    return;
+  }
+
+  if (pathname === '/anchor/repin' && request.method === 'POST') {
+    readJsonBody(request, response, async (data) => {
+      if (!anchor.configured) {
+        anchorNotConfigured(response);
+        return;
+      }
+      writeAnchorResult(response, await anchor.repin(data.session_id));
+    });
+    return;
+  }
+
+  if (pathname === '/anchor/replay' && request.method === 'POST') {
+    readJsonBody(request, response, async (data) => {
+      if (!anchor.configured) {
+        anchorNotConfigured(response);
+        return;
+      }
+      writeAnchorResult(response, await anchor.replay(data.receipt_id));
+    });
+    return;
+  }
+
   response.writeHead(404);
   response.end(JSON.stringify({ error: 'Not found' }));
 };
@@ -2799,8 +2987,16 @@ async function startServer() {
       const sg = craTelemetry.softGuardsEnabled ? ' CRA soft guardrails: on' : '';
       console.log(`[${APP_DISPLAY_NAME}] CRA${file}${so}${sg}`);
     }
+    console.log(`[${APP_DISPLAY_NAME}] Anchor configured: ${anchor.configured}`);
     console.log(`[${APP_DISPLAY_NAME}] Endpoints:`);
     console.log(`  GET  /health          - Server health check`);
+    if (anchor.configured) {
+      console.log(`  GET  /anchor/status   - Anchor gateway probe (token stays on this server)`);
+      console.log(`  POST /anchor/sessions - Open a pinned Anchor session`);
+      console.log(`  POST /anchor/query    - Run SQL through Anchor`);
+      console.log(`  POST /anchor/repin    - Pin the session to a new snapshot`);
+      console.log(`  POST /anchor/replay   - Replay an Anchor receipt`);
+    }
     console.log(`  GET  /cra-telemetry-status - CRA session telemetry status (opt-in)`);
     console.log(`  POST /reload-rules    - Reload SQL rules from experiments/sql-practice-rules.json`);
     console.log(`  POST /sql-feedback     - User feedback on generated SQL (logs to data/sql-feedback.jsonl)`);
