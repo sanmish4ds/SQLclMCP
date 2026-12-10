@@ -76,6 +76,12 @@
   force = true
 
 [[redirects]]
+  from = "/anchor/schema"
+  to = "https://sqlclmcp-1.onrender.com/anchor/schema"
+  status = 200
+  force = true
+
+[[redirects]]
   from = "/anchor/status"
   to = "https://sqlclmcp-1.onrender.com/anchor/status"
   status = 200
