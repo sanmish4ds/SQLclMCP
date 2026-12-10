@@ -4,7 +4,8 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { spawn } = require('child_process');
-const { createAnchorClient } = require('./anchor-client');
+const { createAnchorClient, classifyAnchorFailure, normalizeQuery } = require('./anchor-client');
+const { suggestLeadingSqlTypo } = require('./app/sql-typo');
 const { createMockAnchorServer } = require('./scripts/mock-anchor');
 
 const TOKEN = 'mock-token';
@@ -200,6 +201,158 @@ test('unreachable gateway and a bad token fail without throwing', async () => {
   }
 });
 
+test('reconciliation status is read from an object or left null', () => {
+  const reconciled = normalizeQuery({
+    decision: 'allow',
+    rows: [{ AMOUNT: 1 }],
+    receipt: { id: 'rcpt_obj', scn: 7, reconciliation: { status: 'reconciled', detail: 'matched' } },
+  });
+  assert.strictEqual(reconciled.receipt.reconciliation, 'reconciled');
+  assert.strictEqual(JSON.stringify(reconciled).includes('matched'), false);
+  const skipped = normalizeQuery({
+    decision: 'allow',
+    rows: [{ AMOUNT: 1 }],
+    receipt: { id: 'rcpt_na', scn: 9, reconciliation: { status: 'not_applicable' } },
+  });
+  assert.strictEqual(skipped.receipt.reconciliation, 'not_applicable');
+  const missing = normalizeQuery({
+    decision: 'allow',
+    rows: [{ AMOUNT: 1 }],
+    receipt: { id: 'rcpt_null', scn: 8, reconciliation: null },
+  });
+  assert.strictEqual(missing.receipt.reconciliation, null);
+  assert.strictEqual(missing.receipt.scn, 8);
+});
+
+test('demo schema comes from list_tables and describe_table, then is cached', async () => {
+  const mock = createMockAnchorServer({ token: TOKEN });
+  const port = await listen(mock);
+  const client = createAnchorClient({
+    ANCHOR_URL: 'http://127.0.0.1:' + port,
+    ANCHOR_HTTP_TOKEN: TOKEN,
+  });
+  try {
+    const schema = await client.demoSchema();
+    const again = await client.demoSchema();
+    assert.strictEqual(schema.source, 'anchor');
+    const sales = schema.tables.find((table) => table.name === 'SALES');
+    const accounts = schema.tables.find((table) => table.name === 'ACCOUNTS');
+    assert.ok(sales.columns.some((col) => col.name === 'AMOUNT'));
+    assert.ok(sales.columns.some((col) => col.name === 'REGION_ID'));
+    assert.ok(sales.columns.some((col) => col.name === 'SOLD_ON'));
+    assert.ok(sales.columns.some((col) => col.name === 'ORDER_ID'));
+    assert.ok(accounts.columns.some((col) => col.name === 'BALANCE'));
+    assert.ok(accounts.columns.some((col) => col.name === 'REGION'));
+    assert.strictEqual(again.source, 'anchor');
+    assert.strictEqual(mock.mcpCalls, 1);
+  } finally {
+    await closeServer(mock);
+  }
+});
+
+test('catalog tools missing falls back to the static Anchor demo tables', async () => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'no catalog' }));
+  });
+  const port = await listen(server);
+  const client = createAnchorClient({
+    ANCHOR_URL: 'http://127.0.0.1:' + port,
+    ANCHOR_HTTP_TOKEN: TOKEN,
+    ANCHOR_TIMEOUT_MS: '2000',
+  });
+  try {
+    const schema = await client.demoSchema();
+    assert.strictEqual(schema.source, 'static');
+    assert.ok(schema.tables.some((table) => table.name === 'SALES' && table.columns.some((col) => col.name === 'AMOUNT')));
+    assert.ok(schema.tables.some((table) => table.name === 'ACCOUNTS' && table.columns.some((col) => col.name === 'BALANCE')));
+    assert.ok(!schema.tables.some((table) => table.columns.some((col) => col.name === 'ORDER_ID')));
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('a one-letter SQL typo is suggested and ordinary text is left alone', () => {
+  const hit = suggestLeadingSqlTypo('ELECT SUM(amount) FROM sales');
+  assert.ok(hit);
+  assert.strictEqual(hit.to, 'SELECT');
+  assert.strictEqual(hit.sql, 'SELECT SUM(amount) FROM sales');
+  assert.strictEqual(suggestLeadingSqlTypo('SELECT SUM(amount) FROM sales'), null);
+  assert.strictEqual(suggestLeadingSqlTypo('Explain what a join is'), null);
+});
+
+test('Anchor database errors keep the gateway text and mark a dead session', async () => {
+  const mock = createMockAnchorServer({ token: TOKEN });
+  const port = await listen(mock);
+  const client = createAnchorClient({
+    ANCHOR_URL: 'http://127.0.0.1:' + port,
+    ANCHOR_HTTP_TOKEN: TOKEN,
+  });
+  try {
+    const session = await client.openSession();
+    const na = await client.query({
+      session_id: session.session_id,
+      sql: 'SELECT amount FROM sales -- anchor:recon-na',
+    });
+    assert.strictEqual(na.decision, 'allow');
+    assert.strictEqual(na.receipt.reconciliation, 'not_applicable');
+    const ora = await client.query({
+      session_id: session.session_id,
+      sql: 'SELECT amount FROM missing_table -- anchor:ora',
+    });
+    assert.strictEqual(ora.ok, false);
+    assert.strictEqual(ora.status, 400);
+    assert.strictEqual(ora.decision, 'error');
+    assert.strictEqual(ora.show_rows, false);
+    assert.strictEqual(ora.rows, null);
+    assert.strictEqual(ora.receipt, null);
+    assert.strictEqual(ora.reason, 'ORA-00942: table or view does not exist');
+    assert.strictEqual(ora.error, 'ORA-00942: table or view does not exist');
+    assert.notStrictEqual(ora.error, 'HTTP 400');
+
+    const next = await client.query({
+      session_id: session.session_id,
+      sql: 'SELECT amount FROM sales',
+      follow_up: true,
+    });
+    assert.strictEqual(next.ok, false);
+    assert.strictEqual(next.status, 400);
+    const afterFailure = classifyAnchorFailure({
+      status: next.status,
+      message: next.error,
+      priorQueryFailed: true,
+    });
+    assert.strictEqual(afterFailure.sessionInvalid, true);
+    assert.match(afterFailure.message, /session is invalid after a failed query/);
+
+    const fresh = await client.openSession();
+    const http400 = await client.query({
+      session_id: fresh.session_id,
+      sql: 'SELECT * FROM LINEITEM -- anchor:http-400',
+    });
+    assert.strictEqual(http400.status, 400);
+    assert.match(http400.error, /ORA-00904/);
+    assert.strictEqual(http400.error.includes('Turn Anchor mode off'), false);
+    const firstFailure = classifyAnchorFailure({
+      status: 400,
+      message: http400.error,
+      priorQueryFailed: false,
+    });
+    assert.strictEqual(firstFailure.sessionInvalid, false);
+
+    const missing = await client.query({ session_id: 'sess_missing', sql: 'SELECT 1 FROM dual' });
+    assert.strictEqual(missing.status, 404);
+    assert.match(missing.error, /unknown session/);
+    assert.strictEqual(classifyAnchorFailure({
+      status: 404,
+      message: missing.error,
+      priorQueryFailed: false,
+    }).sessionInvalid, true);
+  } finally {
+    await closeServer(mock);
+  }
+});
+
 test('UI does not mention the server token', () => {
   const html = fs.readFileSync(path.join(__dirname, 'app', 'index.html'), 'utf8');
   const server = fs.readFileSync(path.join(__dirname, 'sql-learn-server.js'), 'utf8');
@@ -209,6 +362,9 @@ test('UI does not mention the server token', () => {
   assert.ok(html.includes('data-anchor-replay'));
   assert.ok(html.includes('anchorRepin'));
   assert.ok(html.includes('not a zero-row result'));
+  assert.ok(html.includes('Start a fresh snapshot'));
+  assert.ok(html.includes('suggestLeadingSqlTypo'));
+  assert.strictEqual(html.includes('Turn Anchor mode off to run SQL on the lab database'), false);
   assert.ok(server.includes('anchor_configured: anchor.configured'));
   assert.strictEqual(server.includes('ANCHOR_HTTP_TOKEN'), false);
 });
@@ -266,12 +422,16 @@ test('HTTP routes keep direct /execute-sql and hide the token', async () => {
       ANCHOR_URL: 'http://127.0.0.1:' + mockPort,
       ANCHOR_HTTP_TOKEN: TOKEN,
       EXECUTE_SQL_ENABLED: 'false',
+      ENABLE_LLM_SQL_GEN: 'false',
+      LLM_API_KEY: '',
       BOOK_EPUB_URL: '',
       BOOK_EPUB_PATH: '',
     }),
   });
   try {
     await waitForText(proc, 'HTTP API listening', 20000);
+    const typoJs = await fetch('http://127.0.0.1:' + appPort + '/sql-typo.js').then((r) => r.text());
+    assert.match(typoJs, /function suggestLeadingSqlTypo/);
     const health = await fetch('http://127.0.0.1:' + appPort + '/health').then((r) => r.json());
     assert.strictEqual(health.anchor_configured, true);
     assert.strictEqual(health.execute_sql_available, false);
@@ -317,6 +477,71 @@ test('HTTP routes keep direct /execute-sql and hide the token', async () => {
     assert.strictEqual(status.configured, true);
     assert.strictEqual(status.reachable, true);
     assert.strictEqual(JSON.stringify(status).includes(TOKEN), false);
+
+    assert.strictEqual(allowed.receipt.reconciliation, 'reconciled');
+    const schema = await fetch('http://127.0.0.1:' + appPort + '/anchor/schema').then((r) => r.json());
+    assert.strictEqual(schema.source, 'anchor');
+    const sales = schema.tables.find((table) => table.name === 'SALES');
+    assert.ok(sales.columns.some((col) => col.name === 'ORDER_ID'));
+
+    const lookupQuestion = 'How many regions are there?';
+    const anchoredGen = await fetch('http://127.0.0.1:' + appPort + '/generate-sql', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: lookupQuestion, anchor_schema: true }),
+    });
+    const anchoredBody = await anchoredGen.json();
+    assert.notStrictEqual(anchoredBody.generated_sql, 'SELECT COUNT(*) FROM REGION');
+    assert.ok(anchoredBody.schema_tables.some((table) => table.name === 'SALES' && table.columns.includes('ORDER_ID')));
+    const plainGen = await fetch('http://127.0.0.1:' + appPort + '/generate-sql', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: lookupQuestion }),
+    }).then((r) => r.json());
+    assert.strictEqual(plainGen.generated_sql, 'SELECT COUNT(*) FROM REGION');
+
+    const oraSession = await fetch('http://127.0.0.1:' + appPort + '/anchor/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    }).then((r) => r.json());
+    const ora = await fetch('http://127.0.0.1:' + appPort + '/anchor/query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_id: oraSession.session_id,
+        sql: 'SELECT amount FROM missing_table -- anchor:ora',
+      }),
+    });
+    const oraBody = await ora.json();
+    assert.strictEqual(ora.status, 400);
+    assert.strictEqual(oraBody.decision, 'error');
+    assert.strictEqual(oraBody.rows, null);
+    assert.strictEqual(oraBody.receipt, null);
+    assert.strictEqual(oraBody.session_invalid, false);
+    assert.strictEqual(oraBody.reason, 'ORA-00942: table or view does not exist');
+    assert.strictEqual(oraBody.error, 'ORA-00942: table or view does not exist');
+    assert.notStrictEqual(oraBody.error, 'HTTP 400');
+    const stuck = await fetch('http://127.0.0.1:' + appPort + '/anchor/query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: oraSession.session_id, sql: 'SELECT amount FROM sales', follow_up: true }),
+    });
+    const stuckBody = await stuck.json();
+    assert.strictEqual(stuck.status, 400);
+    assert.strictEqual(stuckBody.session_invalid, true);
+    assert.match(stuckBody.error, /session is invalid after a failed query/);
+    assert.strictEqual(String(stuckBody.error).includes('Turn Anchor mode off'), false);
+
+    const missingSession = await fetch('http://127.0.0.1:' + appPort + '/anchor/query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: 'sess_missing', sql: 'SELECT 1 FROM dual' }),
+    });
+    const missingBody = await missingSession.json();
+    assert.strictEqual(missingSession.status, 404);
+    assert.match(missingBody.error, /unknown session/);
+    assert.strictEqual(missingBody.session_invalid, true);
   } finally {
     await stopProc(proc);
     await closeServer(mock);

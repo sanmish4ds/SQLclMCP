@@ -43,6 +43,10 @@ Open `http://127.0.0.1:3000`. Turn **Anchor mode** on (it is off until you do). 
 SQL comments select other mock responses (the mock does not judge the SQL):
 
 - `-- anchor:withhold` — withheld, with a reason (not zero rows)
+- `-- anchor:ora` — database error text such as `ORA-00942` (the next call on that session is invalid)
+- `-- anchor:http-400` — the same kind of error as an HTTP 400 body
+
+In Anchor mode the tutor is given Anchor's demo tables (`list_tables` / `describe_table`, cached) instead of the TPC-H lab schema. A one-letter slip such as `ELECT SUM(amount)` is offered back as `SELECT` rather than sent to the model.
 - `-- anchor:refuse` — refused
 - `-- anchor:lease-failed` — the pinned snapshot could not be leased
 - `-- anchor:attest-refused` — attestation refused

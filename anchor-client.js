@@ -48,6 +48,26 @@ function normalizeDecision(raw) {
   if (s === 'withhold' || s === 'withheld') return 'withhold';
   if (s === 'refuse' || s === 'refused' || s === 'denied' || s === 'deny') return 'refuse';
   if (s === 'lease_failed' || s === 'lease_failure') return 'lease_failed';
+  if (s === 'error' || s === 'db_error' || s === 'query_error' || s === 'failed') return 'error';
+  return null;
+}
+
+function messageText(value) {
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  const obj = asObject(value);
+  if (!obj) return null;
+  return firstString(obj.message, obj.detail, obj.reason, obj.error) || null;
+}
+
+function reconciliationStatus(value) {
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  if (typeof value === 'boolean') return value ? 'reconciled' : 'not_reconciled';
+  const obj = asObject(value);
+  if (!obj) return null;
+  const status = firstString(pick(obj, ['status', 'state', 'result', 'outcome']));
+  if (status) return status;
+  if (typeof obj.reconciled === 'boolean') return obj.reconciled ? 'reconciled' : 'not_reconciled';
   return null;
 }
 
@@ -98,9 +118,7 @@ function normalizeReceipt(payload) {
   const receipt = asObject(root.receipt) || asObject(root.proof) || {};
   const id = safeId(pick(receipt, ['id', 'receipt_id', 'receiptId']) || pick(root, ['receipt_id', 'receiptId']));
   const scn = pick(receipt, ['scn', 'snapshot', 'snapshot_scn', 'system_change_number']);
-  let reconciliation = firstString(
-    pick(receipt, ['reconciliation', 'reconciliation_status', 'reconciliationStatus']),
-  );
+  let reconciliation = reconciliationStatus(pick(receipt, ['reconciliation', 'reconciliation_status', 'reconciliationStatus']));
   if (!reconciliation && typeof receipt.reconciled === 'boolean') {
     reconciliation = receipt.reconciled ? 'reconciled' : 'not_reconciled';
   }
@@ -162,6 +180,7 @@ function defaultReason(decision) {
   if (decision === 'withhold') return 'Anchor withheld this answer.';
   if (decision === 'refuse') return 'Anchor refused this answer.';
   if (decision === 'lease_failed') return 'Anchor could not run this query on the pinned snapshot.';
+  if (decision === 'error') return 'Anchor returned an error.';
   return null;
 }
 
@@ -171,13 +190,12 @@ function normalizeQuery(payload) {
   if (!decision) decision = 'allow';
   const showRows = decision === 'allow';
   const tabular = showRows ? normalizeTabular(root) : { columns: [], rows: null };
-  const reason = firstString(
-    pick(root, ['reason', 'message', 'detail', 'withhold_reason', 'refusal_reason', 'error']),
-  ) || defaultReason(decision);
+  const reason = messageText(pick(root, ['reason', 'message', 'detail', 'withhold_reason', 'refusal_reason', 'error']))
+    || defaultReason(decision);
   return {
     success: true,
     decision,
-    reason: showRows ? (firstString(pick(root, ['reason', 'message', 'detail'])) ) : reason,
+    reason: showRows ? messageText(pick(root, ['reason', 'message', 'detail'])) : reason,
     show_rows: showRows,
     columns: tabular.columns,
     rows: showRows ? tabular.rows : null,
@@ -300,9 +318,12 @@ function createAnchorClient(env = process.env) {
       }
       if (res.status === 401) return { ok: false, status: 401, error: 'unauthorized' };
       if (!res.ok) {
-        const upstream = asObject(json);
-        const msg = (upstream && (upstream.error || upstream.message)) || ('HTTP ' + res.status);
-        return { ok: false, status: res.status, error: msg };
+        const upstream = asObject(json) || {};
+        const msg = messageText(upstream.error)
+          || messageText(upstream.message)
+          || messageText(upstream.reason)
+          || ('HTTP ' + res.status);
+        return { ok: false, status: res.status, error: msg, body: upstream };
       }
       return { ok: true, status: res.status, body: json };
     } catch (err) {
@@ -356,7 +377,22 @@ function createAnchorClient(env = process.env) {
     const maxRows = Number(src.maxRows != null ? src.maxRows : src.max_rows);
     if (Number.isFinite(maxRows) && maxRows > 0) payload.max_rows = Math.min(500, Math.floor(maxRows));
     const res = await request('POST', '/v1/query', payload);
-    if (!res.ok) return failure(res);
+    if (!res.ok) {
+      const upstream = asObject(res.body);
+      if (upstream && normalizeDecision(pick(upstream, ['decision', 'outcome', 'verdict'])) === 'error') {
+        const normalized = normalizeQuery(upstream);
+        const reason = normalized.reason || res.error;
+        return {
+          ok: false,
+          status: res.status,
+          ...normalized,
+          success: false,
+          reason,
+          error: reason,
+        };
+      }
+      return failure(res);
+    }
     return { ok: true, ...normalizeQuery(res.body) };
   }
 
@@ -376,6 +412,208 @@ function createAnchorClient(env = process.env) {
       pinned: true,
       drift: normalizeDrift(body.drift, scn === undefined ? null : scn),
     };
+  }
+
+  const STATIC_TABLES = [
+    {
+      schema: 'ANCHOR_APP',
+      name: 'SALES',
+      columns: [
+        { name: 'AMOUNT', type: null },
+        { name: 'REGION_ID', type: null },
+        { name: 'SOLD_ON', type: null },
+      ],
+    },
+    {
+      schema: 'ANCHOR_APP',
+      name: 'ACCOUNTS',
+      columns: [
+        { name: 'BALANCE', type: null },
+        { name: 'REGION', type: null },
+      ],
+    },
+  ];
+
+  let schemaCache = null;
+  let mcpSessionId = null;
+  let mcpRpc = 1;
+
+  function staticSchema() {
+    return {
+      source: 'static',
+      tables: STATIC_TABLES.map((table) => ({
+        schema: table.schema,
+        name: table.name,
+        columns: table.columns.map((col) => ({ name: col.name, type: col.type })),
+      })),
+    };
+  }
+
+  function parseMcpPayload(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return null;
+    if (raw.startsWith('{') || raw.startsWith('[')) {
+      try { return JSON.parse(raw); } catch (_) { return null; }
+    }
+    const dataLines = raw.split(/\r?\n/).filter((line) => line.startsWith('data:'));
+    for (let i = dataLines.length - 1; i >= 0; i -= 1) {
+      const payload = dataLines[i].slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      try { return JSON.parse(payload); } catch (_) { /* keep looking */ }
+    }
+    return null;
+  }
+
+  function toolPayload(body) {
+    const result = asObject(body && body.result) || {};
+    if (result.structuredContent && typeof result.structuredContent === 'object') return result.structuredContent;
+    const content = Array.isArray(result.content) ? result.content : [];
+    const text = content.map((part) => (part && typeof part.text === 'string' ? part.text : '')).join('\n').trim();
+    if (!text) return result;
+    try { return JSON.parse(text); } catch (_) { return text; }
+  }
+
+  function parseTableList(payload) {
+    const value = typeof payload === 'string' ? payload : payload;
+    let items = [];
+    if (Array.isArray(value)) items = value;
+    else if (asObject(value)) {
+      const obj = value;
+      items = obj.tables || obj.table_names || obj.names || [];
+    } else if (typeof value === 'string') {
+      const lines = value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      items = lines;
+    }
+    const tables = [];
+    for (const item of items) {
+      if (typeof item === 'string' && item.trim()) {
+        const parts = item.trim().split('.');
+        const name = parts.pop();
+        tables.push({ schema: parts.join('.') || null, name: name.toUpperCase() });
+      } else if (asObject(item)) {
+        const name = firstString(item.table, item.table_name, item.name, item.tableName);
+        if (!name) continue;
+        tables.push({
+          schema: firstString(item.schema, item.owner, item.table_schema),
+          name: name.toUpperCase(),
+        });
+      }
+    }
+    return tables.slice(0, 30);
+  }
+
+  function parseColumns(payload, tableName) {
+    let rows = [];
+    if (Array.isArray(payload)) rows = payload;
+    else if (asObject(payload)) {
+      const obj = payload;
+      rows = obj.columns || obj.fields || obj.column_names || [];
+      if (!Array.isArray(rows) && Array.isArray(obj.tables)) {
+        const match = obj.tables.find((table) => {
+          const name = firstString(table.name, table.table, table.table_name);
+          return name && name.toUpperCase() === tableName;
+        });
+        if (match) rows = match.columns || [];
+      }
+    }
+    if (!Array.isArray(rows)) return [];
+    return rows.map((col, index) => {
+      if (typeof col === 'string') return { name: col.toUpperCase(), type: null };
+      const obj = asObject(col) || {};
+      const name = firstString(obj.name, obj.column_name, obj.column, obj.field) || columnName(col, index);
+      const type = firstString(obj.type, obj.data_type, obj.dataType);
+      return { name: String(name).toUpperCase(), type };
+    }).filter((col) => col.name);
+  }
+
+  async function mcpPost(payload, { notify = false } = {}) {
+    if (!configured || !token) return { ok: false, status: 0, body: null };
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const headers = {
+        Accept: 'application/json, text/event-stream',
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + token,
+      };
+      if (mcpSessionId) {
+        headers['mcp-session-id'] = mcpSessionId;
+        headers['Mcp-Session-Id'] = mcpSessionId;
+      }
+      const res = await fetch(baseUrl + '/mcp', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+      });
+      const sid = res.headers.get('mcp-session-id') || res.headers.get('Mcp-Session-Id');
+      if (sid) mcpSessionId = sid.trim();
+      const text = await res.text();
+      const body = parseMcpPayload(text);
+      if (!res.ok || (body && body.error)) return { ok: false, status: res.status, body };
+      return { ok: true, status: res.status, body };
+    } catch (_) {
+      return { ok: false, status: 0, body: null };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function loadLiveSchema() {
+    const init = await mcpPost({
+      jsonrpc: '2.0',
+      id: mcpRpc++,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'easy-nl2sql', version: '1.0.0' },
+      },
+    });
+    if (!init.ok) return null;
+    await mcpPost({ jsonrpc: '2.0', method: 'notifications/initialized' }, { notify: true });
+    const listed = await mcpPost({
+      jsonrpc: '2.0',
+      id: mcpRpc++,
+      method: 'tools/call',
+      params: { name: 'list_tables', arguments: {} },
+    });
+    if (!listed.ok) return null;
+    const tables = parseTableList(toolPayload(listed.body));
+    if (!tables.length) return null;
+    for (const table of tables) {
+      const described = await mcpPost({
+        jsonrpc: '2.0',
+        id: mcpRpc++,
+        method: 'tools/call',
+        params: {
+          name: 'describe_table',
+          arguments: {
+            table_name: table.name,
+            table: table.name,
+            name: table.name,
+            schema: table.schema || undefined,
+          },
+        },
+      });
+      table.columns = described.ok ? parseColumns(toolPayload(described.body), table.name) : [];
+    }
+    return { source: 'anchor', tables };
+  }
+
+  async function demoSchema() {
+    const now = Date.now();
+    if (schemaCache && schemaCache.until > now) return schemaCache.value;
+    let value = null;
+    try {
+      value = await loadLiveSchema();
+    } catch (_) {
+      value = null;
+    }
+    if (!value || !value.tables || !value.tables.length) value = staticSchema();
+    const ttl = value.source === 'anchor' ? 5 * 60 * 1000 : 15000;
+    schemaCache = { until: now + ttl, value };
+    return value;
   }
 
   async function replay(receiptId) {
@@ -398,7 +636,25 @@ function createAnchorClient(env = process.env) {
     query,
     repin,
     replay,
+    demoSchema,
   };
+}
+
+function formatAnchorSchemaHint(schema) {
+  const tables = schema && Array.isArray(schema.tables) ? schema.tables : [];
+  if (!tables.length) return 'ANCHOR_APP.SALES (AMOUNT, REGION_ID, SOLD_ON)\nANCHOR_APP.ACCOUNTS (BALANCE, REGION)';
+  return tables.map((table) => {
+    const cols = (table.columns || []).map((col) => (col.type ? col.name + ' ' + col.type : col.name)).join(', ');
+    const qual = table.schema ? table.schema + '.' + table.name : table.name;
+    return qual + (cols ? ' (' + cols + ')' : '');
+  }).join('\n');
+}
+
+function classifyAnchorFailure({ status, message, priorQueryFailed }) {
+  const msg = String(message || '').trim() || 'Anchor query failed';
+  const textInvalid = /unknown session|invalid session|session is invalid|session (was )?not found|session expired|no longer valid/i.test(msg);
+  const sessionInvalid = status === 404 || textInvalid || (status === 400 && !!priorQueryFailed);
+  return { message: msg, sessionInvalid };
 }
 
 module.exports = {
@@ -408,4 +664,7 @@ module.exports = {
   normalizeReplay,
   normalizeReceipt,
   normalizeAttestation,
+  formatAnchorSchemaHint,
+  classifyAnchorFailure,
+  reconciliationStatus,
 };

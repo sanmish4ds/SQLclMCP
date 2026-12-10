@@ -66,7 +66,7 @@ const {
   synthesizeVerdict,
 } = require('./hallucination-grounding');
 const { sqlFirewall, createGuardrailsClient } = require('./guardrails-client');
-const { createAnchorClient } = require('./anchor-client');
+const { createAnchorClient, formatAnchorSchemaHint } = require('./anchor-client');
 let oracledb;
 try { oracledb = require('oracledb'); } catch (_) { oracledb = null; }
 
@@ -580,7 +580,10 @@ async function generateSqlWithLLM(question, opts = {}) {
     };
   }
 
-  const schemaHint = [
+  const anchorSchema = opts.anchorSchema || null;
+  const schemaHint = anchorSchema
+    ? formatAnchorSchemaHint(anchorSchema)
+    : [
     'CRITICAL: The user Oracle database has ONLY these eight tables—no Sales, Employees, Products, or other invented names.',
     'Every ```sql example the user might run MUST use only: REGION, NATION, CUSTOMER, ORDERS, LINEITEM, SUPPLIER, PART, PARTSUPP.',
     'TPC-H columns (exact spellings; Oracle rejects wrong names):',
@@ -600,7 +603,17 @@ async function generateSqlWithLLM(question, opts = {}) {
     'Prefer year filters as date ranges: d >= DATE \'YYYY-01-01\' AND d < ADD_MONTHS(DATE \'YYYY-01-01\',12).',
   ].join(' ');
 
-  const tutorSystem = [
+  const tutorSystem = anchorSchema
+    ? [
+      'You are an expert SQL tutor. This conversation runs on the Anchor demo database, not the TPC-H lab.',
+      'Write Oracle SQL: one SELECT or WITH … SELECT. Use FETCH FIRST n ROWS ONLY, not LIMIT.',
+      'Use ONLY the tables and columns below. Do not use LINEITEM, ORDERS, CUSTOMER, NATION, REGION, SUPPLIER, PART, or PARTSUPP.',
+      'If the user already wrote SQL, keep their table and column names. Do not rewrite that SQL onto a different schema.',
+      '',
+      'Schema reference:',
+      schemaHint,
+    ].join('\n')
+    : [
     'You are an expert SQL tutor for technical interviews and Oracle SQL. The user may ask ANYTHING about SQL:',
     'concepts (joins, keys, indexes, window functions, CTEs, etc.), comparisons, or questions about their practice database.',
     '',
@@ -626,8 +639,9 @@ async function generateSqlWithLLM(question, opts = {}) {
   ].join(' ');
 
   const userQ = String(question || '').trim();
-  const userWithSchemaReminder =
-    userQ +
+  const userWithSchemaReminder = anchorSchema
+    ? userQ + '\n\n[Assistant: Every ```sql block must use only the Anchor demo tables above. If the user wrote SQL, do not retarget it to another schema.]'
+    : userQ +
     '\n\n[Assistant: Every ```sql block must be one runnable Oracle SELECT or WITH … SELECT on TPC-H only—copy-paste ready, no DDL/DML, no placeholders.]';
 
   const useBook =
@@ -648,8 +662,11 @@ async function generateSqlWithLLM(question, opts = {}) {
       '1) Decide whether these passages **clearly discuss** the user’s question (e.g. UNION vs UNION ALL, joins, windows—whatever they asked).\n' +
       '2) **If yes:** Optionally start with one short line, e.g. **Course book:** … in **«section/chapter name»** (*' +
       bookTitle +
-      '*). Use the **exact section title** from the excerpt headers `[n] Section: …`. Then give the full Markdown answer; any ```sql must be **runnable** Oracle SELECT/WITH on TPC-H only.\n' +
-      '3) **If no** (excerpts are off-topic, too narrow, or a poor match—common for very broad questions like “what is SQL?”): **Ignore the excerpts** and answer fully from **general SQL / interview knowledge** and TPC-H rules. **Do not** say the book does not cover the topic, **do not** say you were “not given” passages, and **do not** apologize for missing book material—just teach the answer. **Do not** invent a chapter name.\n' +
+      '*). Use the **exact section title** from the excerpt headers `[n] Section: …`. Then give the full Markdown answer; any ```sql must be **runnable** Oracle SELECT/WITH on ' +
+      (anchorSchema ? 'the Anchor demo tables only' : 'TPC-H only') + '.\n' +
+      '3) **If no** (excerpts are off-topic, too narrow, or a poor match—common for very broad questions like “what is SQL?”): **Ignore the excerpts** and answer fully from **general SQL / interview knowledge** and ' +
+      (anchorSchema ? 'the Anchor demo schema' : 'TPC-H rules') +
+      '. **Do not** say the book does not cover the topic, **do not** say you were “not given” passages, and **do not** apologize for missing book material—just teach the answer. **Do not** invent a chapter name.\n' +
       '4) Never quote long passages verbatim; paraphrase and teach.\n';
   }
 
@@ -1024,6 +1041,11 @@ async function expandGuidedChapterWithLLM(chapterId, level) {
 
 async function generateSql(question, mode = 'hybrid', opts = {}) {
   const noBook = { book_citations: [], book_context_used: false };
+
+  // Anchor mode must not answer from the TPC-H rule list or past TPC-H query logs.
+  if (opts.anchorSchema) {
+    return generateSqlWithLLM(question, { ...opts, queryLogUserMessage: null });
+  }
 
   if (mode === 'lookup') {
     const hit = lookupSql(question);
@@ -1454,14 +1476,26 @@ function writeAnchorResult(response, out) {
   else if (out.status === 401) status = 502;
   let error = (out && out.error) || 'Anchor request failed';
   if (out && out.status === 401) error = 'Anchor rejected the server credential.';
-  if (out && out.status === 404) {
-    error = 'Anchor session or receipt was not found. Turn Anchor mode off and on to pin a new snapshot.';
-  }
-  sendJson(response, status, {
+  const sessionInvalid = !!(out && (
+    out.status === 404
+    || /unknown session|invalid session|session is invalid|session (was )?not found|session expired|no longer valid/i.test(String(error || ''))
+  ));
+  const body = {
     success: false,
     error,
+    session_invalid: sessionInvalid,
     unavailable: !!(out && (out.unavailable || out.configured === false)) || status === 503,
-  });
+  };
+  if (out && out.decision) {
+    body.decision = out.decision;
+    body.reason = out.reason || error;
+    body.rows = out.rows;
+    body.show_rows = out.show_rows;
+    body.rowCount = out.rowCount;
+    body.receipt = out.receipt || null;
+    body.columns = out.columns || [];
+  }
+  sendJson(response, status, body);
 }
 
 function sanitizeAnchorPrincipal(value) {
@@ -1557,6 +1591,19 @@ const requestHandler = (request, response) => {
       },
       docs: process.env.APP_DOCS_URL || '',
     }));
+    return;
+  }
+
+  // GET /sql-typo.js — small helper used by the lab chat (also a static file on Netlify)
+  if (pathname === '/sql-typo.js' && request.method === 'GET') {
+    try {
+      const js = fs.readFileSync(path.join(__dirname, 'app', 'sql-typo.js'));
+      response.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
+      response.end(js);
+    } catch (err) {
+      response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      response.end('sql-typo.js not found');
+    }
     return;
   }
 
@@ -2102,12 +2149,35 @@ const requestHandler = (request, response) => {
           return;
         }
 
-        const verifyOracle = data.verify_with_oracle === true;
+        const verifyOracle = data.verify_with_oracle === true && data.anchor_schema !== true;
         const verifyIncludeResults = verifyOracle && data.verify_include_results !== false;
+        let anchorSchema = null;
+        if (data.anchor_schema === true) {
+          if (!anchor.configured) {
+            response.writeHead(503);
+            response.end(JSON.stringify({
+              success: false,
+              error: 'Anchor is not configured',
+              anchor_configured: false,
+            }));
+            return;
+          }
+          anchorSchema = await anchor.demoSchema();
+        }
+        const schemaTables = anchorSchema
+          ? anchorSchema.tables.map((table) => ({
+            schema: table.schema,
+            name: table.name,
+            columns: (table.columns || []).map((col) => col.name),
+          }))
+          : null;
 
         // Guardrail 2: duplicate-question cache (cost saver). Verification is applied after cache hit.
         const normQ = normalizeQuestion(question);
-        const cacheKey = `generate|${mode}|${normQ}|ql:${config.queryLogRagEnabled ? 1 : 0}`;
+        const schemaKey = anchorSchema
+          ? anchorSchema.source + ':' + (schemaTables || []).map((table) => table.name + '(' + table.columns.join(',') + ')').join('|')
+          : 'tpch';
+        const cacheKey = `generate|${mode}|${normQ}|ql:${config.queryLogRagEnabled && !anchorSchema ? 1 : 0}|schema:${schemaKey}`;
         const cached = cacheGet(cacheKey);
         if (cached) {
           let safeSqlHit = cached.value.generated_sql || '';
@@ -2166,7 +2236,7 @@ const requestHandler = (request, response) => {
           return;
         }
 
-        const result = await generateSql(question, mode);
+        const result = await generateSql(question, mode, { anchorSchema });
 
         // Guardrail 3: enforce single runnable SELECT/WITH…SELECT output.
         let safeSql = result.sql || '';
@@ -2215,6 +2285,8 @@ const requestHandler = (request, response) => {
             question,
             source: result.source,
             mode,
+            schema_source: anchorSchema ? anchorSchema.source : null,
+            schema_tables: schemaTables,
           }));
           return;
         }
@@ -2229,6 +2301,8 @@ const requestHandler = (request, response) => {
           book_context_used: !!result.book_context_used,
           book_citations: result.book_citations || [],
           cached: false,
+          schema_source: anchorSchema ? anchorSchema.source : null,
+          schema_tables: schemaTables,
         };
         const softList = craSoftNoticesFromEvent(craEvent);
         if (softList.length) payloadOut.cra_soft_notices = softList;
@@ -2870,6 +2944,26 @@ const requestHandler = (request, response) => {
     }).catch(() => {
       if (response.writableEnded) return;
       sendJson(response, 200, { configured: true, reachable: false, error: 'Anchor is unreachable' });
+    });
+    return;
+  }
+
+  if (pathname === '/anchor/schema' && request.method === 'GET') {
+    if (!anchor.configured) {
+      anchorNotConfigured(response);
+      return;
+    }
+    anchor.demoSchema().then((schema) => {
+      if (response.writableEnded) return;
+      sendJson(response, 200, {
+        success: true,
+        source: schema.source,
+        tables: schema.tables,
+        hint: formatAnchorSchemaHint(schema),
+      });
+    }).catch(() => {
+      if (response.writableEnded) return;
+      sendJson(response, 502, { success: false, error: 'Could not read the Anchor schema' });
     });
     return;
   }

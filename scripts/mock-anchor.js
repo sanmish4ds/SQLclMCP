@@ -60,6 +60,17 @@ function createMockAnchorServer(options = {}) {
 
   function fixture(sql, principal) {
     const text = String(sql || '');
+    if (/anchor:\s*recon-null/i.test(text)) {
+      return { decision: 'allow', reason: null, rows: [{ REGION: 'EAST', REVENUE: 40 }], reconciliation: null };
+    }
+    if (/anchor:\s*recon-na/i.test(text)) {
+      return {
+        decision: 'allow',
+        reason: null,
+        rows: [{ REGION: 'EAST', REVENUE: 40 }],
+        reconciliationStatus: 'not_applicable',
+      };
+    }
     if (/anchor:\s*lease[-_ ]?failed/i.test(text)) {
       return { decision: 'lease_failed', reason: 'Could not lease the pinned snapshot.', rows: [] };
     }
@@ -95,10 +106,85 @@ function createMockAnchorServer(options = {}) {
   }
 
   const server = http.createServer(async (req, res) => {
+    server.mcpCalls = server.mcpCalls || 0;
     const url = new URL(req.url, 'http://127.0.0.1');
     try {
       if (req.method === 'GET' && url.pathname === '/health') {
         send(res, 200, { status: 'ok', service: 'anchor', version: '0.1.0' });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/mcp') {
+        if (!authorized(req)) {
+          send(res, 401, { error: 'unauthorized' });
+          return;
+        }
+        const mcpBody = await readBody(req);
+        if (mcpBody.method === 'initialize') {
+          res.setHeader('mcp-session-id', 'mock-mcp');
+          send(res, 200, {
+            jsonrpc: '2.0',
+            id: mcpBody.id,
+            result: {
+              protocolVersion: '2025-03-26',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'anchor', version: '0.1.0' },
+            },
+          });
+          return;
+        }
+        if (mcpBody.method === 'notifications/initialized') {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (mcpBody.method === 'tools/call') {
+          const name = mcpBody.params && mcpBody.params.name;
+          const args = (mcpBody.params && mcpBody.params.arguments) || {};
+          if (name === 'list_tables') {
+            server.mcpCalls += 1;
+            send(res, 200, {
+              jsonrpc: '2.0',
+              id: mcpBody.id,
+              result: {
+                content: [{
+                  type: 'text',
+                  text: JSON.stringify([
+                    { schema: 'ANCHOR_APP', table: 'SALES' },
+                    { schema: 'ANCHOR_APP', table: 'ACCOUNTS' },
+                  ]),
+                }],
+              },
+            });
+            return;
+          }
+          if (name === 'describe_table') {
+            const table = String(args.table_name || args.table || args.name || '').toUpperCase();
+            const columns = table === 'ACCOUNTS'
+              ? [
+                { name: 'BALANCE', type: 'NUMBER' },
+                { name: 'REGION', type: 'VARCHAR2' },
+              ]
+              : [
+                { name: 'AMOUNT', type: 'NUMBER' },
+                { name: 'REGION_ID', type: 'VARCHAR2' },
+                { name: 'SOLD_ON', type: 'DATE' },
+                { name: 'ORDER_ID', type: 'NUMBER' },
+              ];
+            send(res, 200, {
+              jsonrpc: '2.0',
+              id: mcpBody.id,
+              result: { content: [{ type: 'text', text: JSON.stringify({ table, columns }) }] },
+            });
+            return;
+          }
+          send(res, 200, {
+            jsonrpc: '2.0',
+            id: mcpBody.id,
+            error: { code: -32601, message: 'unknown tool' },
+          });
+          return;
+        }
+        send(res, 400, { error: 'unsupported mcp method' });
         return;
       }
       if (!authorized(req)) {
@@ -117,6 +203,7 @@ function createMockAnchorServer(options = {}) {
           acquired_at: new Date().toISOString(),
           backend: 'mock',
           queries: 0,
+          broken: false,
         };
         sessions.set(id, session);
         send(res, 200, {
@@ -153,6 +240,26 @@ function createMockAnchorServer(options = {}) {
           send(res, 404, { error: 'unknown session' });
           return;
         }
+        if (session.broken) {
+          send(res, 400, { error: 'session is invalid after a failed query' });
+          return;
+        }
+        const sqlText = String(body.sql || '');
+        if (/anchor:\s*http-400/i.test(sqlText)) {
+          session.broken = true;
+          send(res, 400, { error: 'ORA-00904: "LINEITEM"."L_ORDERKEY": invalid identifier' });
+          return;
+        }
+        if (/anchor:\s*ora\b/i.test(sqlText)) {
+          session.broken = true;
+          send(res, 400, {
+            decision: 'error',
+            reason: 'ORA-00942: table or view does not exist',
+            rows: [],
+            receipt: null,
+          });
+          return;
+        }
         const followUp = body.follow_up === true;
         if (followUp && session.queries < 1) {
           send(res, 400, { error: 'follow_up requires an earlier query in this session' });
@@ -160,8 +267,11 @@ function createMockAnchorServer(options = {}) {
         }
         session.queries += 1;
         const picked = fixture(body.sql, body.principal);
+        if (picked.decision === 'error') session.broken = true;
         const receiptId = 'rcpt_' + String(seq++);
-        const reconciliation = picked.decision === 'allow' ? 'reconciled' : picked.decision;
+        const reconciliation = picked.reconciliation === null
+          ? null
+          : { status: picked.reconciliationStatus || (picked.decision === 'allow' ? 'reconciled' : picked.decision) };
         const receipt = {
           id: receiptId,
           scn: session.scn,

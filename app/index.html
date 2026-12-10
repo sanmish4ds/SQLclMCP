@@ -1447,6 +1447,7 @@
   </footer>
 </div><!-- /.app -->
 
+  <script src="sql-typo.js"></script>
   <script>
     // '' = same origin (Render serves UI+API, or Netlify proxies /health, /generate-sql, … to your API).
     // file://: use fallback below. Override: <meta name="sql-learn-api" content="https://your-api.host">.
@@ -1528,6 +1529,9 @@
     let anchorMode = false;
     let anchorSession = null;
     let anchorQueried = false;
+    let anchorQueryFailed = false;
+    const sqlSuggestionMap = {};
+    let sqlSuggestionSeq = 0;
 
     function anchorPrincipalValue() {
       const el = document.getElementById('anchorPrincipal');
@@ -1576,12 +1580,16 @@
       let html = '<div class="anchor-badges">';
       if (receipt) {
         const scn = receipt.scn != null && receipt.scn !== '' ? String(receipt.scn) : '—';
-        const reconRaw = String(receipt.reconciliation || 'unknown').toLowerCase().replace(/[\s-]+/g, '_');
-        const recon = (reconRaw === 'withhold' || reconRaw === 'withheld') ? 'withheld'
-          : (reconRaw === 'refuse' || reconRaw === 'refused') ? 'refused'
-          : reconRaw === 'not_reconciled' ? 'not reconciled'
-          : reconRaw.replace(/_/g, ' ');
-        html += '<span class="anchor-badge anchor-badge--receipt">Snapshot ' + escapeHtml(scn) + ' · ' + escapeHtml(recon) + '</span>';
+        let reconHtml = '';
+        if (receipt.reconciliation) {
+          const reconRaw = String(receipt.reconciliation).toLowerCase().replace(/[\s-]+/g, '_');
+          const recon = (reconRaw === 'withhold' || reconRaw === 'withheld') ? 'withheld'
+            : (reconRaw === 'refuse' || reconRaw === 'refused') ? 'refused'
+            : reconRaw === 'not_reconciled' ? 'not reconciled'
+            : reconRaw.replace(/_/g, ' ');
+          reconHtml = ' · ' + escapeHtml(recon);
+        }
+        html += '<span class="anchor-badge anchor-badge--receipt">Snapshot ' + escapeHtml(scn) + reconHtml + '</span>';
       }
       if (att && att.status === 'complete') {
         html += '<span class="anchor-badge anchor-badge--ok">Complete</span>';
@@ -1617,6 +1625,9 @@
       const badges = anchorBadgesHtml(d);
       const replay = anchorReplayHtml(d.receipt);
       const decision = d.decision || '';
+      if (decision === 'error') {
+        return badges + anchorDecisionHtml('error', 'Anchor error', d.reason || 'Anchor returned an error.') + replay;
+      }
       if (decision && decision !== 'allow') {
         const title = decision === 'withhold' ? 'Withheld'
           : decision === 'refuse' ? 'Refused'
@@ -1637,9 +1648,16 @@
         resultsHtml({ columns: cols, rows: rows }) + replay;
     }
 
+    function anchorFreshButton() {
+      return '<button type="button" class="chat-explain-btn" data-anchor-fresh="1">Start a fresh snapshot</button>' +
+        '<div class="anchor-replay-out"></div>';
+    }
+
     function anchorFailureHtml(err) {
       const msg = (err && err.message) || 'Anchor is unavailable';
-      return anchorDecisionHtml('unavailable', 'Anchor unavailable', msg + ' Turn Anchor mode off to run SQL on the lab database.');
+      const invalid = !!(err && err.sessionInvalid);
+      const title = invalid ? 'Session ended' : 'Anchor error';
+      return anchorDecisionHtml(invalid ? 'unavailable' : 'error', title, msg) + (invalid ? anchorFreshButton() : '');
     }
 
     async function anchorEnsureSession() {
@@ -1659,6 +1677,7 @@
         pinned: data.pinned !== false,
       };
       anchorQueried = false;
+      anchorQueryFailed = false;
       renderAnchorChrome();
       return anchorSession;
     }
@@ -1678,9 +1697,22 @@
         body: JSON.stringify(payload),
       });
       const data = await r.json().catch(function () { return {}; });
-      if (!r.ok || (data.success === false && !data.decision)) {
-        throw new Error(data.error || 'Anchor query failed');
+      if (data.decision === 'error') {
+        if (!data.reason && data.error) data.reason = data.error;
+        anchorQueryFailed = true;
+        anchorQueried = true;
+        return data;
       }
+      if (!r.ok || (data.success === false && !data.decision)) {
+        const rawMsg = data.error || data.reason || 'Anchor query failed';
+        const err = new Error(typeof rawMsg === 'string' ? rawMsg : 'Anchor query failed');
+        const prior = anchorQueryFailed;
+        const textInvalid = /unknown session|invalid session|session is invalid|session (was )?not found|session expired|no longer valid/i.test(err.message);
+        err.sessionInvalid = r.status === 404 || data.session_invalid === true || textInvalid || (r.status === 400 && prior);
+        anchorQueryFailed = true;
+        throw err;
+      }
+      if (data.decision === 'allow') anchorQueryFailed = false;
       anchorQueried = true;
       if (data.receipt && data.receipt.scn != null) {
         anchorSession.scn = data.receipt.scn;
@@ -1729,6 +1761,29 @@
     });
     document.getElementById('anchorRepin').addEventListener('click', function () { void anchorDoRepin(); });
     document.addEventListener('click', async function (ev) {
+      const fresh = ev.target && ev.target.closest ? ev.target.closest('[data-anchor-fresh]') : null;
+      if (fresh && !fresh.disabled) {
+        fresh.disabled = true;
+        const box = fresh.nextElementSibling;
+        anchorSession = null;
+        anchorQueried = false;
+        anchorQueryFailed = false;
+        try {
+          await anchorEnsureSession();
+          if (box) box.textContent = 'Pinned a new snapshot. Send the SQL again.';
+        } catch (e) {
+          if (box) box.textContent = e.message || 'Could not pin a new snapshot';
+        } finally {
+          fresh.disabled = false;
+        }
+        return;
+      }
+      const suggestion = ev.target && ev.target.closest ? ev.target.closest('[data-sql-suggestion]') : null;
+      if (suggestion) {
+        const sql = sqlSuggestionMap[suggestion.getAttribute('data-sql-suggestion')];
+        if (sql) void sendChat(sql);
+        return;
+      }
       const btn = ev.target && ev.target.closest ? ev.target.closest('[data-anchor-replay]') : null;
       if (!btn || btn.disabled) return;
       const box = btn.nextElementSibling;
@@ -3353,7 +3408,7 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(Object.assign(
-            { question, mode: 'hybrid' },
+            { question, mode: 'hybrid', anchor_schema: !!anchorMode },
             craClientPayload(question, 'main_ui')
           )),
         });
@@ -3814,6 +3869,20 @@
       }
 
       try {
+        if (typeof suggestLeadingSqlTypo === 'function') {
+          const typo = suggestLeadingSqlTypo(text);
+          if (typo) {
+            const sid = String(++sqlSuggestionSeq);
+            sqlSuggestionMap[sid] = typo.sql;
+            setBotContent(botDiv,
+              '<div class="chat-label">That looks like SQL</div>' +
+              '<p>The first word <code>' + escapeHtml(typo.from) + '</code> is one letter off <code>' + escapeHtml(typo.to) + '</code>.</p>' +
+              '<pre class="chat-code">' + escapeHtml(typo.sql) + '</pre>' +
+              '<button type="button" class="chat-explain-btn" data-sql-suggestion="' + escapeHtml(sid) + '">Use this SQL</button>'
+            );
+            return;
+          }
+        }
         const kind = classifyInput(text);
 
         if (!dbExecuteReady && !(anchorMode && (kind === 'natural' || kind === 'sql_select'))) {
@@ -3993,6 +4062,7 @@
               {
                 question: text,
                 mode: 'hybrid',
+                anchor_schema: useAnchor,
                 verify_with_oracle: wantVerify,
                 verify_include_results: wantVerify,
               },
