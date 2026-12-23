@@ -181,7 +181,7 @@ flowchart TB
 
 Anchor is a separate private service. This repo only calls its HTTP API and displays the result. Nothing here implements Anchor’s checks.
 
-When `ANCHOR_URL` is set on the Node server, the UI shows an **Anchor mode** toggle (off by default). Turning it on opens a pinned session (`POST /v1/sessions` with `pin: true`). Generated SQL and lab `SELECT`s then go through `POST /v1/query` (with `follow_up` after the first query in that session) instead of `POST /execute-sql` or the lab’s direct Oracle run. With the toggle off, or with `ANCHOR_URL` unset, those existing paths are unchanged.
+When `ANCHOR_URL` is set on the Node server, the UI can show an **Anchor mode** toggle (off by default). The toggle, its explanation, and the receipt and attestation badges stay hidden unless the page URL includes `?anchor=1`. Turning the toggle on opens a pinned session (`POST /v1/sessions` with `pin: true`). Generated SQL and lab `SELECT`s then go through `POST /v1/query` (with `follow_up` after the first query in that session) instead of `POST /execute-sql` or the lab’s direct Oracle run. With the toggle off, with `ANCHOR_URL` unset, or without `?anchor=1`, those existing paths are unchanged.
 
 The browser talks only to this server (`/anchor/status`, `/anchor/sessions`, `/anchor/query`, `/anchor/repin`, `/anchor/replay`). `ANCHOR_HTTP_TOKEN` is attached server-side. Netlify proxies those paths the same way it proxies `/execute-sql`. If Anchor is down, the UI reports that and leaves direct execution available with the toggle off.
 
