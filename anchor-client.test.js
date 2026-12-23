@@ -359,6 +359,9 @@ test('UI does not mention the server token', () => {
   assert.strictEqual(html.includes('ANCHOR_HTTP_TOKEN'), false);
   assert.strictEqual(html.includes('Authorization'), false);
   assert.ok(html.includes('id="anchorModeToggle"'));
+  assert.ok(html.includes("get('anchor') === '1'"));
+  assert.ok(html.includes('anchorDemoUnlocked'));
+  assert.ok(html.includes('bar.hidden = !anchorDemoVisible()'));
   assert.ok(html.includes('data-anchor-replay'));
   assert.ok(html.includes('anchorRepin'));
   assert.ok(html.includes('not a zero-row result'));

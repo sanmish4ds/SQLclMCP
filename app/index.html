@@ -1527,6 +1527,17 @@
     let executeAvailable = false;
     let anchorConfigured = false;
     let anchorMode = false;
+    // Public visitors never see Anchor controls. ?anchor=1 reveals the existing demo UI.
+    const anchorDemoUnlocked = (function () {
+      try {
+        return new URLSearchParams(window.location.search).get('anchor') === '1';
+      } catch (_) {
+        return false;
+      }
+    })();
+    function anchorDemoVisible() {
+      return anchorConfigured && anchorDemoUnlocked;
+    }
     let anchorSession = null;
     let anchorQueried = false;
     let anchorQueryFailed = false;
@@ -1561,8 +1572,8 @@
     function applyAnchorAvailability(data) {
       anchorConfigured = !!(data && data.anchor_configured);
       const bar = document.getElementById('anchorBar');
-      if (bar) bar.hidden = !anchorConfigured;
-      if (!anchorConfigured && anchorMode) {
+      if (bar) bar.hidden = !anchorDemoVisible();
+      if (!anchorDemoVisible() && anchorMode) {
         anchorMode = false;
         anchorSession = null;
         anchorQueried = false;
@@ -1575,6 +1586,7 @@
     }
 
     function anchorBadgesHtml(data) {
+      if (!anchorDemoUnlocked) return '';
       const receipt = data && data.receipt;
       const att = data && data.attestation;
       let html = '<div class="anchor-badges">';

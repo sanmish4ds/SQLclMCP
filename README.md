@@ -38,7 +38,7 @@ Terminal 2:
 ANCHOR_URL=http://127.0.0.1:8791 ANCHOR_HTTP_TOKEN=mock-token npm start
 ```
 
-Open `http://127.0.0.1:3000`. Turn **Anchor mode** on (it is off until you do). Ask a question in the SQL lab, or paste a `SELECT`. Choose principal `NATIONAL` or `EAST` to see an attestation badge. `EAST` is an incomplete answer with an at-least bound.
+Open `http://127.0.0.1:3000/?anchor=1`. The Anchor controls stay hidden on the ordinary page. The `anchor=1` flag reveals them; the toggle is still off until you turn **Anchor mode** on. Ask a question in the SQL lab, or paste a `SELECT`. Choose principal `NATIONAL` or `EAST` to see an attestation badge. `EAST` is an incomplete answer with an at-least bound.
 
 SQL comments select other mock responses (the mock does not judge the SQL):
 
