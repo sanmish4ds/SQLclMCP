@@ -66,6 +66,7 @@ const {
   synthesizeVerdict,
 } = require('./hallucination-grounding');
 const { sqlFirewall, createGuardrailsClient } = require('./guardrails-client');
+const { readLocalLlm, completeChat, AI_UNAVAILABLE } = require('./local-llm');
 const { createAnchorClient, formatAnchorSchemaHint } = require('./anchor-client');
 let oracledb;
 try { oracledb = require('oracledb'); } catch (_) { oracledb = null; }
@@ -142,12 +143,8 @@ const config = {
   dbWalletPath: walletPath, // directory containing tnsnames.ora + wallet files (auto-set from ORACLE_WALLET_ZIP_B64)
   enableLLMSqlGeneration: process.env.ENABLE_LLM_SQL_GEN === 'true',
   enableExecuteSql: process.env.EXECUTE_SQL_ENABLED === 'true',
-  llmApiUrl: process.env.LLM_API_URL || 'https://api.openai.com/v1/chat/completions',
-  llmApiKey: process.env.LLM_API_KEY || '',
-  /** Ollama / local OpenAI-compatible servers often need no API key — set LLM_SKIP_AUTH=true (or OLLAMA=true). */
-  llmSkipAuth: envTruthy(process.env.LLM_SKIP_AUTH) || envTruthy(process.env.OLLAMA),
-  llmModel: process.env.LLM_MODEL || 'gpt-4o-mini',
-  llmTimeoutMs: Number(process.env.LLM_TIMEOUT_MS || 15000),
+  llmModel: readLocalLlm().model,
+  llmTimeoutMs: readLocalLlm().timeoutMs,
   sqlGenerationMode: normalizeSqlGenerationMode(process.env.SQL_GENERATION_MODE),
   /** When a book EPUB is loaded, pass retrieved excerpts into Explain SQL (disable: BOOK_CONTEXT_IN_EXPLAIN=false). */
   bookContextInExplain: process.env.BOOK_CONTEXT_IN_EXPLAIN !== 'false',
@@ -160,14 +157,11 @@ const config = {
 };
 
 function llmCredentialsReady() {
-  return !!(config.llmApiKey || config.llmSkipAuth);
+  return readLocalLlm().ready;
 }
 
-/** Headers for OpenAI-compatible chat completions (OpenAI, Ollama /v1, vLLM, etc.). */
-function llmRequestHeaders() {
-  const h = { 'Content-Type': 'application/json' };
-  if (config.llmApiKey) h.Authorization = `Bearer ${config.llmApiKey}`;
-  return h;
+function preferFetchFirst(sql) {
+  return String(sql || '').replace(/\bLIMIT\s+(\d+)\s*;?\s*$/i, 'FETCH FIRST $1 ROWS ONLY');
 }
 
 let bookIndex = { loaded: false, chunks: [], meta: null, error: null };
@@ -575,7 +569,7 @@ async function generateSqlWithLLM(question, opts = {}) {
       sql: null,
       tutor_response: null,
       source: 'llm_disabled',
-      error: 'LLM_API_KEY is missing (set LLM_SKIP_AUTH=true for Ollama / local servers with no key)',
+      error: AI_UNAVAILABLE,
       ...emptyBookMeta,
     };
   }
@@ -683,38 +677,11 @@ async function generateSqlWithLLM(question, opts = {}) {
   }
   messages.push({ role: 'user', content: userWithSchemaReminder });
 
-  const payload = {
-    model: config.llmModel,
-    temperature: 0.15,
-    messages,
-  };
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), config.llmTimeoutMs);
-
   try {
-    const response = await fetch(config.llmApiUrl, {
-      method: 'POST',
-      headers: llmRequestHeaders(),
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-
-    if (!response.ok) {
-      const bodyText = await response.text();
-      return {
-        sql: null,
-        tutor_response: null,
-        source: 'llm_error',
-        error: `LLM HTTP ${response.status}: ${bodyText.slice(0, 500)}`,
-        book_citations,
-        book_context_used,
-      };
-    }
-
-    const data = await response.json();
-    const content = data?.choices?.[0]?.message?.content || '';
-    const { sql, tutor_response } = splitSqlAndTutorFromLlmContent(content);
+    const content = await completeChat(messages, { temperature: 0.15, timeoutMs: config.llmTimeoutMs });
+    const split = splitSqlAndTutorFromLlmContent(content);
+    const sql = split.sql ? preferFetchFirst(split.sql) : null;
+    const tutor_response = split.tutor_response;
     if (!sql && !tutor_response) {
       return {
         sql: null,
@@ -738,12 +705,10 @@ async function generateSqlWithLLM(question, opts = {}) {
       sql: null,
       tutor_response: null,
       source: 'llm_error',
-      error: isAbort ? 'LLM request timed out' : String(error),
+      error: AI_UNAVAILABLE,
       book_citations,
       book_context_used,
     };
-  } finally {
-    clearTimeout(timeout);
   }
 }
 
@@ -755,7 +720,7 @@ async function explainSqlWithLLM(sql, contextQuestion = '', explainOpts = {}) {
     return {
       explanation: null,
       source: 'llm_disabled',
-      error: 'LLM_API_KEY is missing (set LLM_SKIP_AUTH=true for Ollama / local servers with no key)',
+      error: AI_UNAVAILABLE,
       book_citations: [],
     };
   }
@@ -809,28 +774,11 @@ async function explainSqlWithLLM(sql, contextQuestion = '', explainOpts = {}) {
     ],
   };
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), config.llmTimeoutMs);
   try {
-    const response = await fetch(config.llmApiUrl, {
-      method: 'POST',
-      headers: llmRequestHeaders(),
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-
-    if (!response.ok) {
-      const bodyText = await response.text();
-      return {
-        explanation: null,
-        source: 'llm_error',
-        error: `LLM HTTP ${response.status}: ${bodyText.slice(0, 500)}`,
-        book_citations: bookCitations,
-      };
-    }
-
-    const data = await response.json();
-    const content = String(data?.choices?.[0]?.message?.content || '').trim();
+    const content = String(await completeChat(payload.messages, {
+      temperature: 0.2,
+      timeoutMs: config.llmTimeoutMs,
+    })).trim();
     if (!content) {
       return { explanation: null, source: 'llm_error', error: 'LLM returned empty explanation', book_citations: bookCitations };
     }
@@ -840,11 +788,9 @@ async function explainSqlWithLLM(sql, contextQuestion = '', explainOpts = {}) {
     return {
       explanation: null,
       source: 'llm_error',
-      error: isAbort ? 'LLM request timed out' : String(error),
+      error: AI_UNAVAILABLE,
       book_citations: bookCitations,
     };
-  } finally {
-    clearTimeout(timeout);
   }
 }
 
@@ -885,7 +831,7 @@ async function expandGuidedChapterWithLLM(chapterId, level) {
     return {
       markdown: null,
       source: 'llm_disabled',
-      error: 'LLM_API_KEY is not set (set LLM_SKIP_AUTH=true for Ollama / local servers with no key)',
+      error: AI_UNAVAILABLE,
       ...noRefs,
     };
   }
@@ -985,38 +931,22 @@ async function expandGuidedChapterWithLLM(chapterId, level) {
   );
   payload.max_tokens = expandMaxTok;
 
-  const controller = new AbortController();
   const expandTimeoutMs = Math.min(
-    Math.max(config.llmTimeoutMs * 3, 60000),
+    Math.max(config.llmTimeoutMs, 60000),
     Number(process.env.GUIDED_EXPAND_TIMEOUT_MS || 90000) || 90000,
   );
-  const timeout = setTimeout(() => controller.abort(), expandTimeoutMs);
 
   try {
-    const res = await fetch(config.llmApiUrl, {
-      method: 'POST',
-      headers: llmRequestHeaders(),
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-
-    if (!res.ok) {
-      const bodyText = await res.text();
-      return {
-        markdown: null,
-        source: 'llm_error',
-        error: `LLM HTTP ${res.status}: ${bodyText.slice(0, 400)}`,
-        ...noRefs,
-      };
-    }
-
-    const data = await res.json();
-    const content = String(data?.choices?.[0]?.message?.content || '').trim();
+    const content = String(await completeChat(payload.messages, {
+      temperature: 0.3,
+      maxTokens: expandMaxTok,
+      timeoutMs: expandTimeoutMs,
+    })).trim();
     if (!content) {
       return {
         markdown: null,
         source: 'llm_error',
-        error: 'LLM returned empty content',
+        error: AI_UNAVAILABLE,
         ...noRefs,
       };
     }
@@ -1027,15 +957,12 @@ async function expandGuidedChapterWithLLM(chapterId, level) {
       ...noRefs,
     };
   } catch (error) {
-    const isAbort = error && error.name === 'AbortError';
     return {
       markdown: null,
       source: 'llm_error',
-      error: isAbort ? 'LLM request timed out' : String(error),
+      error: AI_UNAVAILABLE,
       ...noRefs,
     };
-  } finally {
-    clearTimeout(timeout);
   }
 }
 
@@ -1581,7 +1508,7 @@ const requestHandler = (request, response) => {
         book_reload: 'POST /book/reload',
         guided_curriculum: 'GET /guided-curriculum.json — interactive path (same file ships in app/ for Netlify)',
         guided_expand_chapter:
-          'POST /guided-expand-chapter — body: { "chapter_id": "…", "level": "…" } — self-contained markdown lesson; env: GUIDED_EXPAND_MAX_TOKENS (default 3000, cap 4096), GUIDED_EXPAND_TIMEOUT_MS (default 90000); book_context_used always false; requires ENABLE_LLM_SQL_GEN and (LLM_API_KEY or LLM_SKIP_AUTH=true for Ollama)',
+          'POST /guided-expand-chapter — body: { "chapter_id": "…", "level": "…" } — self-contained markdown lesson; env: GUIDED_EXPAND_MAX_TOKENS (default 3000, cap 4096), GUIDED_EXPAND_TIMEOUT_MS (default 90000); book_context_used always false; requires ENABLE_LLM_SQL_GEN and LOCAL_LLM_URL plus LOCAL_LLM_TOKEN',
         guided_podcast_tts_status:
           'GET /guided-podcast-tts-status — JSON { enabled, voice_id, model_id, dialogue_enabled, dialogue_voice_id, … }',
         guided_podcast_tts:
@@ -1880,9 +1807,9 @@ const requestHandler = (request, response) => {
           ? `${config.dbUser}@${config.dbDsn}`
           : null,
         loaded_rules: Object.keys(SQL_GENERATION_RULES).length,
-        llm_enabled: config.enableLLMSqlGeneration,
+        llm_enabled: !!(config.enableLLMSqlGeneration && llmCredentialsReady()),
         guided_chapter_llm_ready: !!(config.enableLLMSqlGeneration && llmCredentialsReady()),
-        llm_skip_auth: !!config.llmSkipAuth,
+        llm_provider: 'local',
         llm_model: config.enableLLMSqlGeneration ? config.llmModel : null,
         sql_generation_mode: config.sqlGenerationMode,
         execute_sql_available: execOk,
@@ -2240,8 +2167,13 @@ const requestHandler = (request, response) => {
 
         // Guardrail 3: enforce single runnable SELECT/WITH…SELECT output.
         let safeSql = result.sql || '';
+        if (safeSql) safeSql = preferFetchFirst(safeSql);
         if (safeSql && !isSafeSingleSelect(safeSql)) {
           safeSql = '';
+        }
+        if (safeSql && !anchorSchema) {
+          const schemaCheck = staticSchemaCheck(safeSql, __dirname);
+          if (schemaCheck.issues.some((issue) => issue.code === 'unknown_table')) safeSql = '';
         }
 
         // Guardrail 4: NeMo output rails (SQL firewall, unsafe ```sql fence redaction, secret leaks, XSS, LLM self-check).
@@ -2279,7 +2211,7 @@ const requestHandler = (request, response) => {
         }
 
         if (!safeSql && !result.tutor_response) {
-          response.writeHead(404);
+          response.writeHead(result.error === AI_UNAVAILABLE ? 503 : 404);
           response.end(JSON.stringify({
             error: result.error || 'No answer generated',
             question,
@@ -3070,11 +3002,9 @@ async function startServer() {
   server.listen(config.httpPort, listenHost, () => {
     console.log(`[${APP_DISPLAY_NAME}] HTTP API listening on http://${listenHost}:${config.httpPort}`);
     console.log(`[${APP_DISPLAY_NAME}] Database: ${config.dbUser}@${config.dbHost}:${config.dbPort}/${config.dbSid}`);
-    const llmEp = config.llmApiUrl.replace(/\?.*$/, '');
     console.log(
-      `[${APP_DISPLAY_NAME}] LLM enabled: ${config.enableLLMSqlGeneration} (model: ${config.llmModel}, skip_auth: ${config.llmSkipAuth})`,
+      `[${APP_DISPLAY_NAME}] Local model enabled: ${!!(config.enableLLMSqlGeneration && llmCredentialsReady())} (model: ${config.llmModel})`,
     );
-    console.log(`[${APP_DISPLAY_NAME}] LLM endpoint: ${llmEp}`);
     if (craTelemetry.enabled || craTelemetry.softGuardsEnabled) {
       const file = craTelemetry.enabled ? ` → ${craTelemetry.logFile}` : '';
       const so = craTelemetry.logStdout ? ' + stdout ([CRA_TELEMETRY] in process logs)' : '';

@@ -12,8 +12,8 @@ Verdict shape:
 
 Env:
   GUARDRAILS_LLM_CHECKS   true (default) | false — drop the LLM self-check rails (deterministic only)
-  GUARDRAILS_MODEL        model for self-check rails (default LLM_MODEL or gpt-4o-mini)
-  LLM_API_KEY / OPENAI_API_KEY, LLM_API_URL (OpenAI-compatible; /chat/completions suffix is stripped)
+  GUARDRAILS_MODEL        model for self-check rails (default LOCAL_LLM_MODEL or qwen2.5:7b-instruct)
+  LOCAL_LLM_URL, LOCAL_LLM_TOKEN  local gate; paid API keys are not used
   GUARDRAILS_TOKEN        optional shared secret; when set, requests need header X-Guardrails-Token
 """
 
@@ -78,23 +78,29 @@ def build_rails(llm_checks: Optional[bool] = None):
     _load_dotenv()
     if llm_checks is None:
         llm_checks = _truthy(os.environ.get("GUARDRAILS_LLM_CHECKS"), True)
-    if not os.environ.get("OPENAI_API_KEY") and os.environ.get("LLM_API_KEY"):
-        os.environ["OPENAI_API_KEY"] = os.environ["LLM_API_KEY"]
-    if not os.environ.get("OPENAI_API_KEY"):
-        # The OpenAI client refuses to construct without a key; deterministic mode never calls it.
+    local_url = os.environ.get("LOCAL_LLM_URL", "").strip().rstrip("/")
+    local_token = os.environ.get("LOCAL_LLM_TOKEN", "").strip()
+    # The OpenAI-compatible client sends this value as Authorization: Bearer.
+    # It is the gate token, not a paid API key. Never copy LLM_API_KEY or OPENAI_API_KEY.
+    os.environ.pop("OPENAI_API_KEY", None)
+    if local_token:
+        os.environ["OPENAI_API_KEY"] = local_token
+    if not local_url or not local_token or "api.openai.com" in local_url or "api.anthropic.com" in local_url:
         if llm_checks:
-            log.warning("No LLM_API_KEY/OPENAI_API_KEY; disabling LLM self-check rails")
+            log.warning("Local model is not configured; disabling LLM self-check rails")
         llm_checks = False
         os.environ["OPENAI_API_KEY"] = "unused"
 
     config = RailsConfig.from_path(str(HERE / "config"))
-    model = os.environ.get("GUARDRAILS_MODEL") or os.environ.get("LLM_MODEL") or "gpt-4o-mini"
+    model = os.environ.get("LOCAL_LLM_MODEL") or os.environ.get("GUARDRAILS_MODEL") or "qwen2.5:7b-instruct"
     for m in config.models:
         if m.type == "main":
             m.model = model
-            api_url = os.environ.get("LLM_API_URL", "").strip()
-            if api_url:
-                m.parameters["base_url"] = api_url.removesuffix("/chat/completions").rstrip("/")
+            if local_url:
+                base = local_url.removesuffix("/chat/completions").rstrip("/")
+                if not base.endswith("/v1") and not base.endswith("/api"):
+                    base = base + "/v1"
+                m.parameters["base_url"] = base
     if not llm_checks:
         config.rails.input.flows = [f for f in config.rails.input.flows if f not in LLM_FLOWS]
         config.rails.output.flows = [f for f in config.rails.output.flows if f not in LLM_FLOWS]

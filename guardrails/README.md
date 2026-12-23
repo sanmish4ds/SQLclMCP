@@ -41,7 +41,7 @@ The Node server also carries a dependency-free JS port of the lexical layer ([..
 ```bash
 uv venv --python 3.12 guardrails/.venv
 uv pip install --python guardrails/.venv/bin/python -r guardrails/requirements-dev.txt
-npm run guardrails                                         # :8088, reads LLM_API_KEY from ../.env
+npm run guardrails                                         # :8088, reads LOCAL_LLM_URL and LOCAL_LLM_TOKEN from ../.env
 GUARDRAILS_URL=http://127.0.0.1:8088 npm start             # Node API with rails on
 ```
 
@@ -62,7 +62,7 @@ npm run test:guardrails                                    # Node firewall and c
 | `GUARDRAILS_FAIL_MODE` | Node | `open` | `closed` returns 503 when the sidecar is unreachable |
 | `GUARDRAILS_TIMEOUT_MS` | Node | `8000` | |
 | `GUARDRAILS_LLM_CHECKS` | sidecar | `true` | `false` keeps only the deterministic rails (no extra LLM cost) |
-| `GUARDRAILS_MODEL` | sidecar | `LLM_MODEL` or `gpt-4o-mini` | self-check model (OpenAI-compatible; honours `LLM_API_URL`) |
+| `GUARDRAILS_MODEL` | sidecar | `LOCAL_LLM_MODEL` or `qwen2.5:7b-instruct` | self-check model on the local gate (`LOCAL_LLM_URL`, `LOCAL_LLM_TOKEN`) |
 | `LAB_ALLOW_DML` | Node | `false` | lets `/api/invoke` `run-sql` execute DDL/DML with autoCommit |
 
 Cost and latency: with LLM checks on, each `/generate-sql` makes two extra small calls (about 0.5–1.5 s each with gpt-4o-mini). Blocked inputs never reach the generation LLM. The service uses about 100 MB RSS.
