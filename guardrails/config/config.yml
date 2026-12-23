@@ -1,11 +1,11 @@
 # NeMo Guardrails config for Easy NL2SQL (https://easynlsql.netlify.app).
 # The model below is only used by the LLM "self check" rails; SQL generation
 # itself stays in sql-learn-server.js. server.py overrides model/base_url from
-# GUARDRAILS_MODEL / LLM_MODEL and LLM_API_URL at startup.
+# LOCAL_LLM_MODEL and LOCAL_LLM_URL at startup. The gate token is LOCAL_LLM_TOKEN.
 models:
   - type: main
     engine: openai
-    model: gpt-4o-mini
+    model: qwen2.5:7b-instruct
     parameters:
       temperature: 0
 
